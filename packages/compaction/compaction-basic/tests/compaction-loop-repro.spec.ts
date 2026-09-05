@@ -26,6 +26,7 @@ import { Session, SessionId, type SessionEvent, type SurfaceEvent } from '@deeps
  */
 
 class ReproCompactionEngine extends BasicCompactionEngine {
+  protected override async summarizationRequestBudget(): Promise<undefined> { return undefined }
   override async summarize(): Promise<{ summary: ContentBlock[]; provider: string; model: string }> {
     return {
       summary: [{ type: 'text', text: 'CHECKPOINT SUMMARY' }],

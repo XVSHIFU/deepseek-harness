@@ -1,0 +1,11 @@
+version: 1
+scenario: local-request-budget-recovery
+profile: headless
+composition: local-request-budget-recovery
+recording: authored
+header:
+  class: local-request-budget-recovery
+  pin: true
+  changes: 1
+replay:
+  override: true

@@ -1,0 +1,13 @@
+# Local request-budget recovery uses the same production compaction provider.
+- id: tool-bash
+  disabled: true
+- id: tool-pwsh
+  disabled: true
+- id: compaction-basic
+  name: '@deepseek-ai/dsh-compaction-basic'
+  config:
+    thresholdRatio: 0.99
+    retainTokens: 20
+    maxTokens: 32
+    maxOverflowRetries: 0
+    maxRequestBudgetCompactions: 1

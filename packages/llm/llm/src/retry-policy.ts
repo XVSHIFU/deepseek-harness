@@ -45,9 +45,9 @@ export interface NormalRetryPolicyConfig {
   backoff?: BackoffConfig
 }
 
-/** Unbounded retry behavior for every model-request failure on one provider route. */
+/** Unbounded retry behavior for provider failures; local request-budget refusals delegate to request recovery. */
 export interface AlwaysRetryPolicyConfig {
-  /** Retry every model-request failure until success, cancellation, or disposal. */
+  /** Retry provider failures until success, cancellation, or disposal, excluding local request-budget refusals. */
   mode: 'always'
   /** Local exponential-backoff and jitter configuration. */
   backoff?: BackoffConfig

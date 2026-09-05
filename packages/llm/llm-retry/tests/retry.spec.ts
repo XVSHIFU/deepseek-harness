@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { Fiber } from '@deepseek-ai/cordis'
-import LlmRuntime, { createUserMessage, ToolCallId, EMPTY_RESPONSE_CODE, LlmAdapter, LlmError, resolveRetryPolicy  } from '@deepseek-ai/dsh-llm'
+import LlmRuntime, { createUserMessage, ToolCallId, EMPTY_RESPONSE_CODE, LOCAL_REQUEST_BUDGET_EXCEEDED_CODE, LlmAdapter, LlmError, resolveRetryPolicy  } from '@deepseek-ai/dsh-llm'
 import type {
   AlwaysRetryPolicyConfig,
   BackoffConfig,
@@ -431,6 +431,79 @@ describe('provider-routed retry policy', () => {
     const idle = waitForIdle(context, agent)
     agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
     await idle
+    expect(adapter.requests).toHaveLength(1)
+    expect(agent.session.snapshotEvents().some(event => event.type === 'llm/retry')).toBe(false)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it.each([
+    ['normal', normalConfig({ retryableCodes: [LOCAL_REQUEST_BUDGET_EXCEEDED_CODE] })],
+    ['always', alwaysConfig()],
+  ])('delegates local request-budget rejection without %s retry or backoff', async (_mode, policy) => {
+    vi.useFakeTimers()
+    const adapter = new ScriptedAdapter([[
+      { type: 'finish', reason: { kind: 'error', failure: {
+        code: LOCAL_REQUEST_BUDGET_EXCEEDED_CODE, message: 'local request budget exceeded',
+      } } },
+    ]])
+    ;({ ctx: context } = await harness(adapter, { mock: policy }))
+    const downstream = vi.fn()
+    context.on('agent/request-error', async (_payload, next) => {
+      downstream()
+      return next()
+    })
+    const agent = await context.agentLoop.create(SessionId('retry-local-budget'), { provider: 'mock', model: 'mock' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'preserve this input' }], source: { kind: 'user' } }))
+    await agent.whenIdle()
+
+    expect(downstream).toHaveBeenCalledOnce()
+    expect(adapter.requests).toHaveLength(1)
+    expect(agent.session.snapshotEvents().some(event => event.type === 'llm/retry' || event.type === 'llm/retry-started')).toBe(false)
+    expect(agent.session.snapshotEvents().at(-1)).toMatchObject({
+      type: 'turn/end', data: { reason: { kind: 'error', error: { code: LOCAL_REQUEST_BUDGET_EXCEEDED_CODE } } },
+    })
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it.each([
+    ['normal', normalConfig({ retryableCodes: [LOCAL_REQUEST_BUDGET_EXCEEDED_CODE] })],
+    ['always', alwaysConfig()],
+  ])('preserves downstream local-budget recovery under %s policy without owning its retry', async (_mode, policy) => {
+    vi.useFakeTimers()
+    const adapter = new ScriptedAdapter([
+      new LlmError('local request budget exceeded', LOCAL_REQUEST_BUDGET_EXCEEDED_CODE),
+      textResponse('specialized consumer completed recovery'),
+    ])
+    ;({ ctx: context } = await harness(adapter, { mock: policy }))
+    const downstream = vi.fn(async (): Promise<RequestErrorAction> => ({ kind: 'retry' }))
+    context.on('agent/request-error', downstream)
+    const agent = await context.agentLoop.create(SessionId('retry-local-budget-delegated'), { provider: 'mock', model: 'mock' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'recover through the owner' }], source: { kind: 'user' } }))
+    await agent.whenIdle()
+
+    expect(downstream).toHaveBeenCalledOnce()
+    expect(adapter.requests).toHaveLength(2)
+    expect(agent.session.snapshotEvents().some(event => event.type === 'llm/retry')).toBe(false)
+    expect(agent.session.snapshotEvents().at(-1)).toMatchObject({ type: 'turn/end', data: { reason: { kind: 'completed' } } })
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it.each([
+    ['normal', normalConfig({ retryableCodes: [LOCAL_REQUEST_BUDGET_EXCEEDED_CODE] })],
+    ['always', alwaysConfig()],
+  ])('preserves a failed local-budget consumer instead of starting %s fallback', async (_mode, policy) => {
+    vi.useFakeTimers()
+    const adapter = new ScriptedAdapter([new LlmError('local request budget exceeded', LOCAL_REQUEST_BUDGET_EXCEEDED_CODE)])
+    ;({ ctx: context } = await harness(adapter, { mock: policy }))
+    const failure = new Error('budget recovery could not produce a valid checkpoint')
+    const reported: unknown[] = []
+    context.on('agent/error', ({ error }) => { reported.push(error) })
+    context.on('agent/request-error', async () => { throw failure })
+    const agent = await context.agentLoop.create(SessionId('retry-local-budget-failed'), { provider: 'mock', model: 'mock' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'do not replay failure' }], source: { kind: 'user' } }))
+    await agent.whenIdle()
+
+    expect(reported).toContain(failure)
     expect(adapter.requests).toHaveLength(1)
     expect(agent.session.snapshotEvents().some(event => event.type === 'llm/retry')).toBe(false)
     expect(vi.getTimerCount()).toBe(0)

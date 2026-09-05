@@ -36,9 +36,9 @@ export type {
   UserMessage,
 } from './message.ts'
 
-/** Serializable provider or transport failure facts; policy decides whether they are retryable. */
+/** Serializable model-request failure facts, including local admission refusals; policy decides recovery. */
 export interface LlmFailure {
-  /** Human-readable provider or transport failure. */
+  /** Human-readable request failure. */
   readonly message: string
   /** Stable provider-neutral machine-routing code. */
   readonly code: string
@@ -48,6 +48,16 @@ export interface LlmFailure {
   readonly providerRetryAfterMs?: number
   /** Opaque provider-issued request identifier for diagnostics. */
   readonly requestId?: ProviderRequestId
+}
+
+/** One provider-local request bound exceeded before any model request is dispatched. */
+export interface LlmRequestBudgetExceeded {
+  /** Counted provider request dimension, independent of the model's token context window. */
+  readonly dimension: 'messages' | 'bytes'
+  /** Complete projected request measurement in the declared dimension. */
+  readonly actual: number
+  /** Provider-owned upper bound for that measurement. */
+  readonly limit: number
 }
 
 /** Plain text visible to the end user. */

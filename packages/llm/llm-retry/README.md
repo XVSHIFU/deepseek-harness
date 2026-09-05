@@ -55,6 +55,8 @@ Each scheduled retry is durable before its wait: the plugin appends a non-surfac
 
 ### Failures and recovery
 
+`LOCAL_REQUEST_BUDGET_EXCEEDED` is always delegated without a retry event or backoff, in both normal and always modes, even when explicitly listed among eligible codes. A downstream compaction policy may repair the surface and authorize retry; if it cannot, or throws, the executor does not resend the unchanged request. This local refusal is the exception to always mode's otherwise unbounded provider-failure policy.
+
 A failure before any final adapter is selected has no provider policy and delegates downstream unchanged. In normal mode, a failure code outside the eligible set, or an exhausted budget, delegates; in always mode, an over-cap provider delay uses the configured local backoff so the policy cannot terminate on that instruction. Nothing here is model-visible: no retry event, delay, provider error, or failed partial output reaches the model or derived messages.
 
 -----

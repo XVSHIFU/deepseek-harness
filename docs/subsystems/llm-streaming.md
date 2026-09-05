@@ -221,9 +221,9 @@ type StreamChunk =
 Every thrown or in-band final-adapter failure normalizes to one serializable provider-neutral payload. `providerRetryAfterMs` is a validated positive delay requested by the provider, not a retry decision; `ProviderRequestId` is an opaque branded string for diagnostics.
 
 ```ts type-equiv
-/** Serializable provider or transport failure facts; policy decides whether they are retryable. */
+/** Serializable model-request failure facts, including local admission refusals; policy decides recovery. */
 interface LlmFailure {
-  /** Human-readable provider or transport failure. */
+  /** Human-readable request failure. */
   readonly message: string
   /** Stable provider-neutral machine-routing code. */
   readonly code: string
@@ -742,6 +742,14 @@ interface PreparedLlmCall {
   /** Config fields materialized by the captured adapter rather than proposed by the caller. */
   readonly adapterDefaults: LlmCallConfigAdapterDefaults
   /**
+   * Check the projected request against the captured adapter generation without I/O.
+   * Repeated checks do not consume the one-shot dispatch. Call-config fields must
+   * match {@link config}; mismatch fails with `INVALID_PREPARED_CALL`.
+   * @param options - assembled request carrying the prepared config.
+   * @returns an exceeded local bound, or `undefined` when the request fits or no bound is declared.
+   */
+  requestBudget(options: GenerateOptions): LlmRequestBudgetExceeded | undefined
+  /**
    * Dispatch this call once through the registration captured during
    * preparation. The request's call-config fields must match {@link config};
    * reuse or mismatch fails with `INVALID_PREPARED_CALL`.
@@ -782,6 +790,14 @@ declare abstract class LlmAdapter {
    * @returns route-owned image pricing, or `undefined` when the route declares none.
    */
   imageRequestPricing(_provider: string, _model: string): LlmImageRequestPricing | undefined;
+  /**
+   * Check the complete projected request against provider-owned message or byte bounds.
+   * Implementations answer synchronously without I/O and do not mutate the request.
+   * Invalid provider configuration remains an error rather than a budget refusal.
+   * @param _options - fully projected request for this adapter.
+   * @returns an exceeded local bound, or `undefined` when the request fits or no bound is declared.
+   */
+  requestBudget(_options: GenerateOptions): LlmRequestBudgetExceeded | undefined;
   /**
    * List models this adapter can currently advertise for one owned provider.
    * The result is advisory: an adapter may accept unlisted model ids, and
@@ -996,7 +1012,9 @@ async prepareCall(config: LlmCallConfig, signal?: AbortSignal): Promise<Prepared
  * Stream one model call as raw chunks (token-level deltas). Replay state is
  * retained only when the same adapter instance owns its historical provider
  * and the target provider. Final adapter selection remains fixed through
- * asynchronous exact-model resolution and dispatch. Adapter selection,
+ * asynchronous exact-model resolution and dispatch. Local request bounds are
+ * checked after defaults and image/replay projection, before adapter dispatch.
+ * Adapter selection,
  * dispatch, and iteration failures become terminal `error` or `aborted`
  * finish chunks; middleware, nested-call, cleanup, and consumer failures
  * remain thrown.

@@ -7,7 +7,7 @@ import { SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { CompactionId } from '@deepseek-ai/dsh-compaction'
 import DeepSeekLlmApiExtensionRegistry from '@deepseek-ai/dsh-deepseek-llm-api-extensions'
-import LlmRuntime, { ToolCallId, createUserMessage, GenerateOptions, LlmAdapter, StreamChunk } from '@deepseek-ai/dsh-llm'
+import LlmRuntime, { ToolCallId, createUserMessage, GenerateOptions, LlmAdapter, StreamChunk, LOCAL_REQUEST_BUDGET_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
 import {
   type Config,
   type ReplayEntry,
@@ -1384,6 +1384,40 @@ describe('apply (the plugin entry)', () => {
     expect(priced?.map(price => price.visualTokens)).toEqual([384, 384])
     expect(priced?.every(price => price.text.includes('640x480px'))).toBe(true)
     expect(ctx.llm.imageRequestPricing('deepseek', 'plain')).toBeUndefined()
+  })
+
+  it('rejects a configured message budget without consuming the recorded model response', async () => {
+    writeSession('session.jsonl', { id: 's1', createdAt: 0 }, [TEXT_CHUNKS])
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    const replay = installLlmReplay(ctx, {
+      file, providers: [{ id: 'budget', models: [{ id: 'limited', maxMessages: 1 }, { id: 'unlimited' }] }],
+    })
+    try {
+      const message = createUserMessage({ content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } })
+      const prepared = await ctx.llm.prepareCall({ provider: 'budget', model: 'limited' })
+      const tooMany = { ...prepared.config, messages: [message, message] }
+      expect(prepared.requestBudget(tooMany)).toEqual({ dimension: 'messages', actual: 2, limit: 1 })
+      expect(await drain(prepared.stream(tooMany))).toEqual([{
+        type: 'finish', reason: { kind: 'error', failure: {
+          code: LOCAL_REQUEST_BUDGET_EXCEEDED_CODE,
+          message: 'Local request messages budget exceeded: 2 exceeds 1',
+        } },
+      }])
+      const unlimited = await ctx.llm.prepareCall({ provider: 'budget', model: 'unlimited' })
+      expect(unlimited.requestBudget({ ...unlimited.config, messages: [message, message] })).toBeUndefined()
+      expect(await drain(ctx.llm.stream({ provider: 'budget', model: 'limited', messages: [message] }))).toEqual(TEXT_CHUNKS)
+      replay.assertConsumed()
+    } finally {
+      replay.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])('rejects maxMessages configured as %s during load', (maxMessages) => {
+    const ctx = new Context()
+    expect(() => { apply(ctx, { file, providers: [{ id: 'm', models: [{ id: 'm', maxMessages }] }] }) })
+      .toThrow('maxMessages must be a positive safe integer')
   })
 
   it('rejects imageRequestTokens on a model without the image modality during load', () => {

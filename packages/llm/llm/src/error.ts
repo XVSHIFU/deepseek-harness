@@ -24,6 +24,9 @@ export class HarnessError extends Error {
 /** Canonical provider-neutral code for a model request rejected because its context window was exceeded. */
 export const CONTEXT_WINDOW_EXCEEDED_CODE = 'CONTEXT_WINDOW_EXCEEDED'
 
+/** A request exceeded a provider-local bound before dispatch, not the model's token context window. */
+export const LOCAL_REQUEST_BUDGET_EXCEEDED_CODE = 'LOCAL_REQUEST_BUDGET_EXCEEDED'
+
 /** Canonical provider-neutral code for an exhausted account quota or balance. */
 export const QUOTA_EXCEEDED_CODE = 'QUOTA'
 

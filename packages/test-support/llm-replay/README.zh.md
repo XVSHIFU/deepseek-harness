@@ -65,6 +65,8 @@ kind: "package-reference"
 
 ### fixture 的工作方式
 
+仅回放模型可把 `providers[].models[].maxMessages` 设为正的安全整数。适配器随后通过真实 LLM 请求预算钩子声明该本地消息数量预算，并在消耗回放条目之前检查；省略则不限制回放。这让快照可以验证真正的本地拒绝与压缩，不必录制伪造的提供方错误。显式覆盖脚本只列出实际到达回放分发的请求，不包含本地拒绝的尝试。
+
 fixture 是运行一次真实 agent 所产生的持久化会话日志（`<scenario>/session.jsonl`）的投影——本插件不录制。它保留 header 与每个事件 payload，但省略正文的 `seq`/`time` envelope（打包行使用 `seq0`/`time0`）；回放在解析时恢复连续的 synthetic envelope，且同一文件不能混用投影正文行与完整正文行。运行时持久化仍写入完整日志。回放从 `assistant/chunk` 事件派生每次模型调用的分片序列，因此已记录 fixture 会回放与在线模型产生的相同逻辑流。fixture 的 `request/header` 内容可能被标记化为 `{{system}}`/`{{tools}}`；回放不受影响，因为派生只读取分片与摘要事件以及第 0 行的会话 header。
 
 ### 嵌套 agent

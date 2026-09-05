@@ -238,6 +238,7 @@ function oversizedToolResult(chars = 3_000, withCompactablePrompt = false): Sess
 }
 
 class TestCompactionEngine extends BasicCompactionEngine {
+  protected override async summarizationRequestBudget(): Promise<undefined> { return undefined }
   summary: ContentBlock[] = [{ type: 'text', text: 'small checkpoint' }]
   rawOutput: ContentBlock[] | undefined
   usage: TokenUsage | undefined
@@ -301,6 +302,7 @@ describe('compact configuration and defaults', () => {
       maxTokens: 8192,
       compactionRetries: 1,
       maxOverflowRetries: 1,
+      maxRequestBudgetCompactions: 1,
       modelPolicies: [],
       auto: true,
     })
@@ -367,6 +369,7 @@ describe('compact configuration and defaults', () => {
         maxTokens: 512,
         compactionRetries: 2,
         maxOverflowRetries: 3,
+        maxRequestBudgetCompactions: 4,
       }],
     }), { provider: 'ratio-provider', model: 'ratio-model' })
     expect(resolveCompactSpec(ratioOverride, 2_000)).toMatchObject({
@@ -377,6 +380,7 @@ describe('compact configuration and defaults', () => {
       maxTokens: 512,
       compactionRetries: 2,
       maxOverflowRetries: 3,
+      maxRequestBudgetCompactions: 4,
     })
   })
 
@@ -420,6 +424,8 @@ describe('compact configuration and defaults', () => {
       [{ maxTokens: 0 }, /maxTokens/],
       [{ compactionRetries: -1 }, /compactionRetries/],
       [{ maxOverflowRetries: -1 }, /maxOverflowRetries/],
+      [{ maxRequestBudgetCompactions: -1 }, /maxRequestBudgetCompactions/],
+      [{ maxRequestBudgetCompactions: 1.5 }, /maxRequestBudgetCompactions/],
       [{ auto: 'yes' }, /auto must be a boolean/],
       [{ summarizationProvider: 1 }, /summarizationProvider must be a string/],
       [{ summarizationModel: 1 }, /summarizationModel must be a string/],

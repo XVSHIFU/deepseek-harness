@@ -10,8 +10,8 @@ import { CompactionEngine, ManualCompactionError } from '@deepseek-ai/dsh-compac
 import type { CompactionResult, CompactionTrigger } from '@deepseek-ai/dsh-compaction'
 import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
-import { CONTEXT_WINDOW_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
-import type { LlmCallConfig } from '@deepseek-ai/dsh-llm'
+import { CONTEXT_WINDOW_EXCEEDED_CODE, LOCAL_REQUEST_BUDGET_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
+import type { LlmCallConfig, LlmRequestBudgetExceeded } from '@deepseek-ai/dsh-llm'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import type { CommandId } from '@deepseek-ai/dsh-commands/brand'
@@ -28,7 +28,7 @@ import {
   compactSurfaceRegion,
   selectCompactableRange,
 } from './region.ts'
-import { summarizeWithLlm } from './summarizer.ts'
+import { buildSummarizationOptions, summarizeWithLlm } from './summarizer.ts'
 import type { SummarizationInput, SummaryResult } from './summarizer.ts'
 import type {
   BasicCompactionConfig,
@@ -91,15 +91,16 @@ const modelPolicy: z<ModelCompactPolicyConfig> = z.object({
   maxTokens: maxTokensSchema,
   compactionRetries: compactionRetriesSchema,
   maxOverflowRetries: maxOverflowRetriesSchema,
+  maxRequestBudgetCompactions: maxOverflowRetriesSchema,
 })
 
 /**
  * Dependency-light compaction backend using `ctx.tokenMeter` for pressure,
  * retention, cited source events, and summary-convergence pricing.
  *
- * `summarize()` is the sole subclass customization hook; the replay and durable
- * mutation strategy stays fixed so every pricing decision uses the singleton
- * token meter.
+ * Custom summarizers also override `summarizationRequestBudget()` to measure
+ * their own auxiliary envelope. The replay and durable mutation strategy stays
+ * fixed so every token-pricing decision uses the singleton token meter.
  */
 export class BasicCompactionEngine extends CompactionEngine {
   static inject = ['llm', 'tokenMeter', 'sessions']
@@ -113,6 +114,7 @@ export class BasicCompactionEngine extends CompactionEngine {
     maxTokens: maxTokensSchema,
     compactionRetries: compactionRetriesSchema,
     maxOverflowRetries: maxOverflowRetriesSchema,
+    maxRequestBudgetCompactions: maxOverflowRetriesSchema,
     modelPolicies: z.array(modelPolicy),
     auto: z.boolean(),
   })
@@ -122,7 +124,8 @@ export class BasicCompactionEngine extends CompactionEngine {
 
   private readonly warnedPressureConfigTargets = new Set<string>()
   private readonly overflowRetries = new WeakMap<Agent, number>()
-  private readonly overflowAgents = new WeakMap<Session, Agent>()
+  private readonly requestBudgetCompactions = new WeakMap<Agent, number>()
+  private readonly recoveryAgents = new WeakMap<Session, Agent>()
 
   constructor(ctx: Context, config: BasicCompactionConfig = {}) {
     super(ctx)
@@ -166,15 +169,51 @@ export class BasicCompactionEngine extends CompactionEngine {
     })
 
     ctx.on('agent/status', ({ agent, status }) => {
-      if (status === 'idle') this.overflowRetries.delete(agent)
+      if (status === 'idle') {
+        this.overflowRetries.delete(agent)
+        this.requestBudgetCompactions.delete(agent)
+      }
     })
 
     // A successful response starts a fresh overflow-recovery sequence even
     // when tool calls continue the same turn into another request.
     ctx.on('session/event', (session, event) => {
       if (event.type !== 'assistant/message') return
-      const agent = this.overflowAgents.get(session)
-      if (agent !== undefined) this.overflowRetries.delete(agent)
+      const agent = this.recoveryAgents.get(session)
+      if (agent !== undefined) {
+        this.overflowRetries.delete(agent)
+        this.requestBudgetCompactions.delete(agent)
+      }
+    })
+
+    ctx.on('agent/request-error', async ({ agent, failure, signal }, next) => {
+      if (failure.code !== LOCAL_REQUEST_BUDGET_EXCEEDED_CODE || signal.aborted) return next()
+      const target = routedTarget(agent.session)
+      if (target === undefined) return next()
+      const policy = resolveTargetPolicy(this.config, target)
+      const attempts = this.requestBudgetCompactions.get(agent) ?? 0
+      if (attempts >= policy.maxRequestBudgetCompactions) return next()
+      this.recoveryAgents.set(agent.session, agent)
+      this.requestBudgetCompactions.set(agent, attempts + 1)
+      const generation = agent.session.surface.replaceGeneration
+      let result: CompactionResult | null = null
+      try {
+        const range = selectCompactableRange(agent.session, this.ctx.tokenMeter.measure(agent.session), 0)
+        if (range !== null) {
+          result = await compactSurfaceRegion(
+            this.regionDependencies(), agent.session, range.start, range.end, agent,
+            { owner: 'current-turn', stability: 'whole-surface', rejectAbortedSummary: true }, signal,
+          )
+        }
+        signal.throwIfAborted()
+      } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : String(error)
+        ctx.logger.warn(`request budget compaction failed: ${message}; preserving the original request error`)
+        return next()
+      }
+      if (result === null || agent.session.surface.replaceGeneration <= generation) return next()
+      logResult(result, 'local request budget')
+      return { kind: 'retry' }
     })
 
     ctx.on('agent/request-error', async (
@@ -182,7 +221,7 @@ export class BasicCompactionEngine extends CompactionEngine {
       next,
     ) => {
       if (failure.code !== CONTEXT_WINDOW_EXCEEDED_CODE || signal.aborted) return next()
-      this.overflowAgents.set(agent.session, agent)
+      this.recoveryAgents.set(agent.session, agent)
       const target = routedTarget(agent.session)
       if (target === undefined) return next()
       const policy = resolveTargetPolicy(this.config, target)
@@ -228,7 +267,8 @@ export class BasicCompactionEngine extends CompactionEngine {
    * Summarize the replayed conversation region through a direct one-shot
    * `ctx.llm.stream()` call whose prefix reuses the conversation's own system
    * prompt, tools, and messages so the provider's KV cache is not invalidated.
-   * Override this sole hook for a template or remote summarizer.
+   * Custom envelopes also override `summarizationRequestBudget()`; template
+   * summarizers without model requests return `undefined` from that hook.
    * @param input - replayed conversation prefix (system, tools, and leading messages) to condense.
    * @param agent - supplies routed-model history, fallback model, and session id.
    * @param signal - optional cancellation forwarded to the adapter.
@@ -244,6 +284,27 @@ export class BasicCompactionEngine extends CompactionEngine {
       ? this.config
       : resolveTargetPolicy(this.config, target)
     return summarizeWithLlm(this.ctx, config, input, agent, signal)
+  }
+
+  /**
+   * Measure the actual auxiliary request before a selected prefix is dispatched.
+   * Overrides must price the same envelope as their `summarize()` implementation;
+   * model-free summarizers return `undefined`.
+   * @param input - candidate balanced conversation prefix.
+   * @param agent - owner supplying the routed summary policy and session id.
+   * @param signal - cancellation for model preparation and budget selection.
+   * @returns the local limit exceeded by this envelope, or `undefined` when it fits.
+   */
+  protected async summarizationRequestBudget(
+    input: SummarizationInput,
+    agent: Agent,
+    signal?: AbortSignal,
+  ): Promise<LlmRequestBudgetExceeded | undefined> {
+    const target = conversationTarget(agent)
+    const config = target === undefined ? this.config : resolveTargetPolicy(this.config, target)
+    const options = buildSummarizationOptions(config, input, agent, signal)
+    const prepared = await this.ctx.llm.prepareCall(options, signal)
+    return prepared.requestBudget({ ...options, ...prepared.config })
   }
 
   /**
@@ -421,10 +482,15 @@ export class BasicCompactionEngine extends CompactionEngine {
   }
 
   /** Bind the effective token meter and dynamically dispatched summarizer hook. */
-  private regionDependencies(): { meter: TokenMeter; summarize: RegionSummarize } {
+  private regionDependencies(): {
+    meter: TokenMeter
+    summarize: RegionSummarize
+    requestBudget: (input: SummarizationInput, agent: Agent, signal?: AbortSignal) => Promise<LlmRequestBudgetExceeded | undefined>
+  } {
     return {
       meter: this.ctx.tokenMeter,
       summarize: (input, owner, abort) => this.summarize(input, owner, abort),
+      requestBudget: (input, owner, abort) => this.summarizationRequestBudget(input, owner, abort),
     }
   }
 }

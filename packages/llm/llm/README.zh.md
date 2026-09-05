@@ -66,6 +66,8 @@ for await (const chunk of ctx.llm.stream({
 
 ### 失败与恢复
 
+适配器可实现同步、无 I/O 的 `requestBudget(options)`，报告消息数量或编码字节上限。`PreparedLlmCall.requestBudget(options)` 通过已捕获的适配器代际测量，不消耗其单次分发机会。运行时会在请求默认值及图像／回放投影完成后、适配器分发前再次检查；拒绝时发出 `LOCAL_REQUEST_BUDGET_EXCEEDED`，不启动提供方请求。这是本地大小拒绝，不是提供方返回的上下文溢出响应。未实现钩子的适配器保持原行为。
+
 每个流都恰好以一个终止 `finish` 分片结束：失败为 `{ kind: 'error', failure }`，取消为 `{ kind: 'aborted', failure }`。失败携带稳定 code，如 `NO_ADAPTER`、`MISSING_CREDENTIAL`、`AUTH`、`RATE_LIMIT` 与 `CONTEXT_WINDOW_EXCEEDED`；消费方依据 code 路由，绝不解析消息文本。点名未注册提供方的请求会以 `NO_ADAPTER` 失败，格式错误的凭据会以 `INVALID_CREDENTIAL` 失败，而不是表现为不透明的 fetch 错误。本服务从不自行重跑请求：重试是 `dsh-llm-retry` 在 agent 失败步骤扩展点上的职责。
 
 -----

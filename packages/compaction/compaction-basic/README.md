@@ -71,12 +71,15 @@ All settings are optional. The defaults start condensing at 80% of the routed mo
 | `maxTokens` | `8192` | Output cap for the summarization request; may include reasoning tokens. |
 | `compactionRetries` | `1` | Extra condensation attempts after the first when pressure remains above threshold. |
 | `maxOverflowRetries` | `1` | Maximum retries after a confirmed context-window overflow; `0` disables recovery only. |
+| `maxRequestBudgetCompactions` | `1` | Maximum compactions for consecutive local request-budget refusals; `0` disables this recovery only. |
 | `modelPolicies` | `[]` | Exact `{ provider, model, ...partialPolicy }` overrides for individual model routes. |
 | `auto` | `true` | Enable automatic condensation and overflow recovery; set `false` for manual-only operation. |
 
 Misconfiguration fails fast: an unknown setting, a duplicate per-model override, both retention forms together, or a ratio retention that is not below the threshold all reject the plugin at load. An absolute `retainTokens` budget — top-level or per-model — that is not below its threshold fails when that model is first used, because the comparison needs the model's context size.
 
 ### What happens when condensation runs
+
+An adapter's `LOCAL_REQUEST_BUDGET_EXCEEDED` refusal also triggers bounded recovery when `auto` is enabled. This path does not prune: it authorizes retry only after a successful durable summary replacement, then the existing loop derives and checks the complete request again. Failed or cancelled summarization preserves the original request failure and the surface. Summary selection measures its own complete request and shortens only at balanced tool-call/result boundaries; an oversized fixed envelope or indivisible unit remains a visible failure. `compactRegion()` reports the actual shortened range. Custom summarizers must override `summarizationRequestBudget()` to measure the same envelope they dispatch; model-free templates return `undefined`.
 
 The oldest balanced span is replaced by one summary message and the recent tail stays verbatim; the conversation continues from the summary. The operation reports how many history items were condensed and the estimated tokens freed. If nothing can be condensed safely — for example the whole conversation is one indivisible unit — nothing changes and nothing is written to the session log. If no model is available to write the summary (no configured target and no routed request yet), condensation fails with a clear error telling you to configure the summarization provider and model or route one request.
 

@@ -32,6 +32,7 @@ const POLICY_CONFIG_KEYS = [
   'maxTokens',
   'compactionRetries',
   'maxOverflowRetries',
+  'maxRequestBudgetCompactions',
 ] as const
 
 /** Complete public top-level configuration key set. */
@@ -91,6 +92,7 @@ export function resolveConfig(config: BasicCompactionConfig = {}): ResolvedConfi
     maxTokens: config.maxTokens ?? 8192,
     compactionRetries: config.compactionRetries ?? 1,
     maxOverflowRetries: config.maxOverflowRetries ?? 1,
+    maxRequestBudgetCompactions: config.maxRequestBudgetCompactions ?? 1,
     modelPolicies,
     auto: config.auto ?? true,
   })
@@ -121,6 +123,7 @@ export function resolveTargetPolicy(
     maxTokens: override?.maxTokens ?? config.maxTokens,
     compactionRetries: override?.compactionRetries ?? config.compactionRetries,
     maxOverflowRetries: override?.maxOverflowRetries ?? config.maxOverflowRetries,
+    maxRequestBudgetCompactions: override?.maxRequestBudgetCompactions ?? config.maxRequestBudgetCompactions,
   })
 }
 
@@ -163,6 +166,7 @@ export function resolveCompactSpec(
     maxTokens: policy.maxTokens,
     compactionRetries: policy.compactionRetries,
     maxOverflowRetries: policy.maxOverflowRetries,
+    maxRequestBudgetCompactions: policy.maxRequestBudgetCompactions,
   })
 }
 
@@ -234,6 +238,7 @@ function validatePolicy(
   const maxTokens = config.maxTokens
   const compactionRetries = config.compactionRetries
   const maxOverflowRetries = config.maxOverflowRetries
+  const maxRequestBudgetCompactions = config.maxRequestBudgetCompactions
   if (thresholdRatio !== undefined) assertRatio(`${name}.thresholdRatio`, thresholdRatio)
   if (retainRatio !== undefined) assertRatio(`${name}.retainRatio`, retainRatio)
   if (retainTokens !== undefined) assertNonNegativeInteger(`${name}.retainTokens`, retainTokens)
@@ -246,6 +251,9 @@ function validatePolicy(
   }
   if (maxOverflowRetries !== undefined) {
     assertNonNegativeInteger(`${name}.maxOverflowRetries`, maxOverflowRetries)
+  }
+  if (maxRequestBudgetCompactions !== undefined) {
+    assertNonNegativeInteger(`${name}.maxRequestBudgetCompactions`, maxRequestBudgetCompactions)
   }
 
   validateSummarizationPair(config, name)

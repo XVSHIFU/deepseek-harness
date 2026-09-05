@@ -66,6 +66,8 @@ After a successful mount, `ctx.llm.listProviders()` reports the registered route
 
 ### Failures and recovery
 
+Adapters may implement synchronous, I/O-free `requestBudget(options)` to report a message-count or encoded-byte limit. `PreparedLlmCall.requestBudget(options)` measures through the captured adapter generation without consuming its one-shot dispatch. The runtime checks again after request defaults and image/replay projection, immediately before adapter dispatch; a refusal emits `LOCAL_REQUEST_BUDGET_EXCEEDED` without starting a provider request. This is a local size refusal, not a provider context-overflow response. An adapter without the hook preserves the previous behavior.
+
 Every stream ends in exactly one terminal `finish` chunk: `{ kind: 'error', failure }` on failure, `{ kind: 'aborted', failure }` on cancellation. Failures carry stable codes such as `NO_ADAPTER`, `MISSING_CREDENTIAL`, `AUTH`, `RATE_LIMIT`, and `CONTEXT_WINDOW_EXCEEDED`; consumers route on the code, never on message text. A request naming an unregistered provider fails with `NO_ADAPTER`, and a malformed credential fails with `INVALID_CREDENTIAL` instead of surfacing as an opaque fetch error. This service never re-runs a request: retrying is the job of `dsh-llm-retry` at the agent's failed-step extension point.
 
 -----

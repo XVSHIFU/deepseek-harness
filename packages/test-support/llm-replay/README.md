@@ -65,6 +65,8 @@ The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-a
 
 ### How the fixture works
 
+A replay-only model may set `providers[].models[].maxMessages` to a positive safe integer. The adapter then declares that local message-count budget through the real LLM request-budget hook, before consuming a replay entry; omission leaves replay unrestricted. This lets a snapshot exercise genuine local refusal and compaction without recording a fake provider error. An explicit override script lists only requests that actually reach replay dispatch, excluding locally refused attempts.
+
 The fixture is a projection of a persisted session log (`<scenario>/session.jsonl`) produced by running the real agent once — this plugin does not record. It keeps the header and every event payload but omits body `seq`/`time` envelopes (`seq0`/`time0` for packed rows); replay restores contiguous synthetic envelopes while parsing, and one file cannot mix projected and complete body rows. Runtime persistence continues to write complete logs. Replay derives each model call's chunk sequence from `assistant/chunk` events, so a recorded fixture replays the same logical stream the live model produced. A fixture may carry its `request/header` content tokenized to `{{system}}`/`{{tools}}`; replay is indifferent because derivation reads only the chunk and summary events plus the line-0 session header.
 
 ### Nested agents

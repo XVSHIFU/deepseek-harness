@@ -21,6 +21,7 @@ import type {
   LlmModelInfo,
   LlmProviderInfo,
   LlmResolvedModelInfo,
+  LlmRequestBudgetExceeded,
   ModelModality,
   ResolvedRetryPolicy,
   RetryPolicyConfig,
@@ -57,6 +58,8 @@ export interface ReplayModelConfig {
   description?: string
   /** Optional positive integer context capacity published by the replay adapter. */
   contextWindow?: number
+  /** Optional local projected-message cap; rejects before consuming a replay entry. */
+  maxMessages?: number
   /** Optional declared input modalities, so a scenario can exercise capability gates (e.g. image-capable `read_image`). */
   inputModalities?: readonly ModelModality[]
   /**
@@ -690,6 +693,14 @@ class ReplayAdapter extends LlmAdapter {
     }
   }
 
+  override requestBudget(options: GenerateOptions): LlmRequestBudgetExceeded | undefined {
+    const limit = this.providers.get(options.provider)?.models
+      ?.find(model => model.id === options.model)?.maxMessages
+    return limit !== undefined && options.messages.length > limit
+      ? { dimension: 'messages', actual: options.messages.length, limit }
+      : undefined
+  }
+
   override listModels(provider: string): Promise<readonly LlmModelInfo[]> {
     const configured = this.providers.get(provider)
     /* v8 ignore next -- LlmRuntime only asks about routes registered from this same map. */
@@ -941,6 +952,13 @@ export interface Config {
 function validateConfiguredModels(providers: ReplayProviderConfig[] | undefined): void {
   for (const provider of providers ?? []) {
     for (const model of provider.models ?? []) {
+      const maxMessages: unknown = model.maxMessages
+      if (maxMessages !== undefined
+        && (!Number.isSafeInteger(maxMessages) || (maxMessages as number) <= 0)) {
+        throw new Error(
+          `llm-replay: provider "${provider.id}" model "${model.id}" maxMessages must be a positive safe integer`,
+        )
+      }
       const modalities: unknown = model.inputModalities
       if (modalities !== undefined && (!Array.isArray(modalities)
         || !modalities.every((modality: unknown) => modality === 'text' || modality === 'image'))) {

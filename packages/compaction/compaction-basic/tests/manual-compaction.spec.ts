@@ -39,6 +39,7 @@ const PROMPT = 'older conversation history '.repeat(60)
 
 /** A summarizer under test control: it can block, fail, or mutate mid-call. */
 class GatedCompactionEngine extends BasicCompactionEngine {
+  protected override async summarizationRequestBudget(): Promise<undefined> { return undefined }
   summary: ContentBlock[] = [{ type: 'text', text: 'checkpoint' }]
   rawOutput: ContentBlock[] | undefined
   usage: TokenUsage | undefined
@@ -538,8 +539,7 @@ describe('compactNow transaction and failure classification', () => {
     const generation = session.surface.replaceGeneration
 
     const running = compact.compactNow(agent, SIGNAL)
-    await Promise.resolve()
-    expect(compact.calls).toHaveLength(1)
+    await vi.waitFor(() => expect(compact.calls).toHaveLength(1))
 
     gate.resolve()
     queueMicrotask(() => {

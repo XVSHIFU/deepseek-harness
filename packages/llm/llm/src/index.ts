@@ -20,6 +20,7 @@ import type {
   LlmModelInfo,
   LlmResolvedModelInfo,
   LlmProviderInfo,
+  LlmRequestBudgetExceeded,
   ModelModality,
   StreamChunk,
 } from './types.ts'
@@ -29,7 +30,7 @@ import type { ResolvedRetryPolicy } from './retry-policy.ts'
 import type { ProviderRequestId } from './brand.ts'
 import { callConfigEquals } from './call-config.ts'
 import type { LlmCallConfig, LlmCallConfigAdapterDefaults } from './call-config.ts'
-import { HarnessError, INVALID_CREDENTIAL_CODE } from './error.ts'
+import { HarnessError, INVALID_CREDENTIAL_CODE, LOCAL_REQUEST_BUDGET_EXCEEDED_CODE } from './error.ts'
 import { normalizeLlmFailure } from './adapter-failure.ts'
 import { normalizeApiKey } from './api-key.ts'
 import { contentHasImage, projectImagesForTextModel } from './content.ts'
@@ -167,6 +168,14 @@ export interface PreparedLlmCall {
   /** Config fields materialized by the captured adapter rather than proposed by the caller. */
   readonly adapterDefaults: LlmCallConfigAdapterDefaults
   /**
+   * Check the projected request against the captured adapter generation without I/O.
+   * Repeated checks do not consume the one-shot dispatch. Call-config fields must
+   * match {@link config}; mismatch fails with `INVALID_PREPARED_CALL`.
+   * @param options - assembled request carrying the prepared config.
+   * @returns an exceeded local bound, or `undefined` when the request fits or no bound is declared.
+   */
+  requestBudget(options: GenerateOptions): LlmRequestBudgetExceeded | undefined
+  /**
    * Dispatch this call once through the registration captured during
    * preparation. The request's call-config fields must match {@link config};
    * reuse or mismatch fails with `INVALID_PREPARED_CALL`.
@@ -180,6 +189,12 @@ export interface PreparedLlmCall {
 export interface PreparedAdapterCall {
   /** Exact model metadata from the same adapter generation as {@link stream}. */
   readonly model: LlmResolvedModelInfo
+  /**
+   * Check a projected request synchronously without I/O using the same generation as {@link stream}.
+   * @param options - fully projected request for the resolved model.
+   * @returns an exceeded local bound, or `undefined` when the request fits.
+   */
+  requestBudget?(options: GenerateOptions): LlmRequestBudgetExceeded | undefined
   /** Dispatch through that generation without re-reading dynamic connection facts. */
   stream(options: GenerateOptions): AsyncIterable<StreamChunk>
 }
@@ -223,6 +238,17 @@ export abstract class LlmAdapter {
   }
 
   /**
+   * Check the complete projected request against provider-owned message or byte bounds.
+   * Implementations answer synchronously without I/O and do not mutate the request.
+   * Invalid provider configuration remains an error rather than a budget refusal.
+   * @param _options - fully projected request for this adapter.
+   * @returns an exceeded local bound, or `undefined` when the request fits or no bound is declared.
+   */
+  requestBudget(_options: GenerateOptions): LlmRequestBudgetExceeded | undefined {
+    return undefined
+  }
+
+  /**
    * List models this adapter can currently advertise for one owned provider.
    * The result is advisory: an adapter may accept unlisted model ids, and
    * consumers must not turn absence into request rejection.
@@ -260,8 +286,10 @@ export abstract class LlmAdapter {
    * @returns model metadata and a one-generation stream entry point.
    */
   async prepareCall(provider: string, model: string, signal?: AbortSignal): Promise<PreparedAdapterCall> {
+    const requestBudget = this.requestBudget.bind(this)
     return {
       model: await this.resolveModel(provider, model, signal),
+      requestBudget,
       stream: options => this.stream(options),
     }
   }
@@ -904,6 +932,7 @@ export class LlmRuntime extends TypertRemoteService {
         ? { maxTokens: true }
         : {},
     })
+    const requestBudget = adapterCall.requestBudget?.bind(adapterCall)
     let dispatched = false
     return Object.freeze({
       config: resolvedConfig,
@@ -913,21 +942,21 @@ export class LlmRuntime extends TypertRemoteService {
       ...modelInfo.inputModalities === undefined
         ? {}
         : { inputModalities: Object.freeze([...modelInfo.inputModalities]) },
+      requestBudget: (options: GenerateOptions): LlmRequestBudgetExceeded | undefined => {
+        assertPreparedConfig(options, resolvedConfig)
+        return requestBudget?.(this.projectRequest(options, modelInfo, registration.adapter))
+      },
       stream: (options: GenerateOptions): AsyncIterable<StreamChunk> => {
         if (dispatched) {
           throw new LlmError('a prepared LLM call can only be dispatched once', 'INVALID_PREPARED_CALL')
         }
-        if (!callConfigEquals(options, resolvedConfig)) {
-          throw new LlmError(
-            'prepared LLM call config changed before adapter dispatch',
-            'INVALID_PREPARED_CALL',
-          )
-        }
+        assertPreparedConfig(options, resolvedConfig)
         dispatched = true
         return this.streamWithRegistration(options, {
           registration,
           config: resolvedConfig,
           modelInfo,
+          requestBudget,
           dispatch: options => adapterCall.stream(options),
         })
       },
@@ -956,8 +985,25 @@ export class LlmRuntime extends TypertRemoteService {
     return Object.isFrozen(options) ? deepFreeze(filtered) : filtered
   }
 
+  /** Apply the same image and replay projections to local measurements and adapter dispatch. */
+  private projectRequest(
+    options: GenerateOptions,
+    modelInfo: LlmResolvedModelInfo,
+    adapter: LlmAdapter,
+  ): GenerateOptions {
+    const projected = modelInfo.inputModalities !== undefined
+      && !modelInfo.inputModalities.includes('image')
+      && options.messages.some(message => contentHasImage(message.content))
+      ? Object.isFrozen(options)
+        ? deepFreeze({ ...options, messages: projectImagesForTextModel(options.messages) as Message[] })
+        : { ...options, messages: projectImagesForTextModel(options.messages) as Message[] }
+      : options
+    return this.forAdapter(projected, adapter)
+  }
+
   /**
-   * Final adapter boundary. Adapter selection, dispatch, iterator construction,
+   * Final adapter boundary. Local budgets see the fully projected request before
+   * dispatch or iterator construction. Adapter selection, dispatch, iterator construction,
    * and iteration failures become one terminal failure chunk. Middleware and
    * downstream consumer failures remain thrown plugin or consumer errors.
    */
@@ -972,35 +1018,34 @@ export class LlmRuntime extends TypertRemoteService {
       let modelInfo: LlmResolvedModelInfo
       let resolvedConfig: LlmCallConfig
       let dispatch: (options: GenerateOptions) => AsyncIterable<StreamChunk>
+      let requestBudget: PreparedAdapterCall['requestBudget']
       if (prepared === undefined) {
         const adapterCall = await adapter.prepareCall(options.provider, options.model, options.signal)
         modelInfo = this.normalizeModelInfo(registration, options.model, adapterCall.model)
         resolvedConfig = this.resolveCallWithInfo(options, modelInfo).config
         dispatch = options => adapterCall.stream(options)
+        requestBudget = adapterCall.requestBudget?.bind(adapterCall)
       } else {
         modelInfo = prepared.modelInfo
         resolvedConfig = prepared.config
         dispatch = prepared.dispatch
+        requestBudget = prepared.requestBudget
       }
-      if (prepared !== undefined && !callConfigEquals(options, resolvedConfig)) {
-        throw new LlmError(
-          'prepared LLM call config changed before adapter dispatch',
-          'INVALID_PREPARED_CALL',
-        )
-      }
+      if (prepared !== undefined) assertPreparedConfig(options, resolvedConfig)
       const resolvedOptions = callConfigEquals(options, resolvedConfig)
         ? options
         : Object.isFrozen(options)
           ? deepFreeze({ ...options, ...resolvedConfig })
           : { ...options, ...resolvedConfig }
-      const projectedOptions = modelInfo.inputModalities !== undefined
-        && !modelInfo.inputModalities.includes('image')
-        && resolvedOptions.messages.some(message => contentHasImage(message.content))
-        ? Object.isFrozen(resolvedOptions)
-          ? deepFreeze({ ...resolvedOptions, messages: projectImagesForTextModel(resolvedOptions.messages) as Message[] })
-          : { ...resolvedOptions, messages: projectImagesForTextModel(resolvedOptions.messages) as Message[] }
-        : resolvedOptions
-      const stream = dispatch(this.forAdapter(projectedOptions, adapter))
+      const projectedOptions = this.projectRequest(resolvedOptions, modelInfo, adapter)
+      const exceeded = requestBudget?.(projectedOptions)
+      if (exceeded !== undefined) {
+        throw new LlmError(
+          `Local request ${exceeded.dimension} budget exceeded: ${exceeded.actual} exceeds ${exceeded.limit}`,
+          LOCAL_REQUEST_BUDGET_EXCEEDED_CODE,
+        )
+      }
+      const stream = dispatch(projectedOptions)
       iterator = stream[Symbol.asyncIterator]()
     } catch (error: unknown) {
       yield adapterFailureChunk(error, options.signal)
@@ -1041,7 +1086,9 @@ export class LlmRuntime extends TypertRemoteService {
    * Stream one model call as raw chunks (token-level deltas). Replay state is
    * retained only when the same adapter instance owns its historical provider
    * and the target provider. Final adapter selection remains fixed through
-   * asynchronous exact-model resolution and dispatch. Adapter selection,
+   * asynchronous exact-model resolution and dispatch. Local request bounds are
+   * checked after defaults and image/replay projection, before adapter dispatch.
+   * Adapter selection,
    * dispatch, and iteration failures become terminal `error` or `aborted`
    * finish chunks; middleware, nested-call, cleanup, and consumer failures
    * remain thrown.
@@ -1061,6 +1108,16 @@ export class LlmRuntime extends TypertRemoteService {
       'llm/stream',
       options,
       () => this.adapterStream(options, prepared),
+    )
+  }
+}
+
+/** Reject config drift without consuming a prepared dispatch or invoking its adapter. */
+function assertPreparedConfig(options: GenerateOptions, config: LlmCallConfig): void {
+  if (!callConfigEquals(options, config)) {
+    throw new LlmError(
+      'prepared LLM call config changed before adapter dispatch',
+      'INVALID_PREPARED_CALL',
     )
   }
 }
@@ -1087,6 +1144,7 @@ interface PreparedDispatch {
   readonly config: LlmCallConfig
   readonly modelInfo: LlmResolvedModelInfo
   readonly dispatch: (options: GenerateOptions) => AsyncIterable<StreamChunk>
+  readonly requestBudget?: PreparedAdapterCall['requestBudget']
 }
 
 export default LlmRuntime

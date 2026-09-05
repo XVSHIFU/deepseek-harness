@@ -16,8 +16,8 @@ import {
 } from '@deepseek-ai/dsh-compaction'
 import type { CompactionResult } from '@deepseek-ai/dsh-compaction'
 import type { CommandId } from '@deepseek-ai/dsh-commands/brand'
-import { createUserMessage, errorChain } from '@deepseek-ai/dsh-llm'
-import type { Message, UserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, errorChain, LlmError, LOCAL_REQUEST_BUDGET_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
+import type { LlmRequestBudgetExceeded, Message, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { TokenMeasurement, TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import { SessionSeq, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -27,6 +27,7 @@ import type { SummarizationInput, SummaryResult } from './summarizer.ts'
 interface RegionDependencies {
   readonly meter: TokenMeter
   summarize(input: SummarizationInput, agent: Agent, signal?: AbortSignal): Promise<SummaryResult>
+  requestBudget(input: SummarizationInput, agent: Agent, signal?: AbortSignal): Promise<LlmRequestBudgetExceeded | undefined>
 }
 
 /** One validated inclusive span of current surface positions. */
@@ -57,6 +58,8 @@ interface CompactionTransactionOptions {
   readonly owner: 'current-turn' | null
   /** Surface relationship that must survive asynchronous summarization. */
   readonly stability: 'whole-surface' | 'selected-span'
+  /** Require a live signal at the final commit boundary for request-budget recovery. */
+  readonly rejectAbortedSummary?: boolean
   /** Optional durability checkpoint after a successfully closed bracket. */
   readonly flush?: () => Promise<void>
   /** Manual command that initiated this transaction, when present. */
@@ -200,7 +203,7 @@ export async function compactSurfaceRegion(
   let stage: TransactionFailure['stage'] = 'summary'
 
   try {
-    const prepared = prepareCompaction(dependencies, session, selection)
+    const prepared = await prepareBudgetedCompaction(dependencies, session, selection, agent, assertStable, signal)
     const summarized = await summarizeCompaction(
       dependencies,
       prepared,
@@ -209,7 +212,7 @@ export async function compactSurfaceRegion(
       options.sourceCommandId,
       signal,
     )
-    if (options.owner === null) signal?.throwIfAborted()
+    if (options.owner === null || options.rejectAbortedSummary) signal?.throwIfAborted()
     assertStable(dependencies, session, summarized)
     stage = 'commit'
     const pending = commitCompactionBody(session, startEvent, summarized)
@@ -360,6 +363,38 @@ function prepareCompaction(
     shadowedTokenCount: selectedNodes.reduce((total, node) => total + node.heuristicTokens, 0),
     shadowedRouteTokenCount: selectedNodes.reduce((total, node) => total + node.tokens, 0),
     input: buildSummarizationInput(session, selection.shadowedSeqs),
+  }
+}
+
+/** Search only shorter balanced prefixes while retaining the original transaction lock. */
+async function prepareBudgetedCompaction(
+  dependencies: RegionDependencies,
+  session: Session,
+  selection: SurfaceSelection,
+  agent: Agent,
+  assertStable: StabilityCheck,
+  signal?: AbortSignal,
+): Promise<PreparedCompaction> {
+  let prepared = prepareCompaction(dependencies, session, selection)
+  while (true) {
+    signal?.throwIfAborted()
+    const exceeded = await dependencies.requestBudget(prepared.input, agent, signal)
+    signal?.throwIfAborted()
+    assertStable(dependencies, session, prepared)
+    if (exceeded === undefined) return prepared
+    let endIdx = prepared.endIdx - 1
+    while (endIdx >= prepared.startIdx
+      // oxlint-disable-next-line typescript/no-non-null-assertion
+      && !toolPairingBalancedAfter(session, session.surface.nodes[endIdx]!)) endIdx -= 1
+    if (endIdx < prepared.startIdx) {
+      throw new LlmError(
+        `compaction summary request budget exceeded: ${exceeded.dimension} ${exceeded.actual} > ${exceeded.limit}; no balanced prefix fits`,
+        LOCAL_REQUEST_BUDGET_EXCEEDED_CODE,
+      )
+    }
+    // oxlint-disable-next-line typescript/no-non-null-assertion
+    const shortened = validateSurfaceRegion(session, prepared.start, session.surface.nodes[endIdx]!)
+    prepared = prepareCompaction(dependencies, session, shortened)
   }
 }
 
